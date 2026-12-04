@@ -1,0 +1,151 @@
+name: CI — Backend Automated QA (JUnit 5 + MockMvc + k6)
+
+on:
+  push:
+    branches: [master, main, 'test/**']
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  unit-and-webmvc:
+    name: JUnit 5 + Mockito + MockMvc Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Grant execute permission on Maven Wrapper
+        run: chmod +x mvnw
+
+      - name: Run Unit and WebMvc Gate Tests (excluding known defects)
+        run: ./mvnw -B test "-Dtest=!MokattaApiApplicationTests" -DexcludedGroups=known-defect
+
+      - name: Run Known-Defect Documentation Tests (expected failures on open bugs)
+        continue-on-error: true
+        run: ./mvnw -B test "-Dtest=!MokattaApiApplicationTests" -Dgroups=known-defect
+
+      - name: Upload Surefire Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-surefire-reports
+          path: target/surefire-reports/
+          retention-days: 14
+
+  integration-postgres-and-k6:
+    name: Spring Boot + PostgreSQL 15 + k6 Performance & Concurrency
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: mokatta_test
+          POSTGRES_USER: mokatta
+          POSTGRES_PASSWORD: mokatta_ci_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U mokatta -d mokatta_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      SERVER_PORT: '8080'
+      DB_URL: jdbc:postgresql://localhost:5432/mokatta_test
+      DB_USERNAME: mokatta
+      DB_PASSWORD: mokatta_ci_pass
+      JWT_SECRET: mokatta-ci-secret-key-minimum-32-bytes-long-2026
+      JWT_EXPIRATION_MS: '86400000'
+      JWT_REFRESH_EXPIRATION_MS: '604800000'
+      CORS_ALLOWED_ORIGIN: http://localhost:4200
+      SWAGGER_ENABLED: 'true'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Grant execute permission on Maven Wrapper
+        run: chmod +x mvnw
+
+      - name: Run Spring Boot Integration Context Load & Flyway Migrations
+        run: ./mvnw -B test -Dtest=MokattaApiApplicationTests
+
+      - name: Package mokattAPI JAR
+        run: ./mvnw -B package -DskipTests
+
+      - name: Seed CI QA operator into PostgreSQL
+        run: |
+          PGPASSWORD=mokatta_ci_pass psql -h localhost -U mokatta -d mokatta_test -c "INSERT INTO users (name, email, password) VALUES ('QA CI Operador', 'qa-ci@mokatta.com', '\$2a\$12\$m2g9mta9s/avlMKj.clbnuV5RNOYEKHYueVjnO6h/wlHRDDpPU1Ka') ON CONFLICT (email) DO NOTHING;"
+
+      - name: Start mokattAPI in background and wait for health check
+        run: |
+          nohup java -jar target/mokatta-api-*.jar > mokattapi-ci.log 2>&1 &
+          echo $! > mokattapi.pid
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/actuator/health | grep -q '"status":"UP"'; then
+              echo "mokattAPI UP on attempt $i"
+              exit 0
+            fi
+            sleep 2
+          done
+          cat mokattapi-ci.log
+          exit 1
+
+      - name: Install Grafana k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Run k6 Load Test (inventory-load.js)
+        env:
+          API_BASE_URL: http://127.0.0.1:8080
+          MOKATTA_EMAIL: qa-ci@mokatta.com
+          MOKATTA_PASSWORD: MokattaCi2026!
+        run: |
+          set -o pipefail
+          mkdir -p k6-results
+          k6 run k6/inventory-load.js --summary-export k6-results/load-summary.json | tee k6-results/load.log
+
+      - name: Run k6 Concurrency Test (CON-19 / RP-03 Lost Update probe)
+        env:
+          API_BASE_URL: http://127.0.0.1:8080
+          MOKATTA_EMAIL: qa-ci@mokatta.com
+          MOKATTA_PASSWORD: MokattaCi2026!
+        run: |
+          set -o pipefail
+          mkdir -p k6-results
+          k6 run k6/inventory-concurrency.js --summary-export k6-results/concurrency-summary.json | tee k6-results/concurrency.log
+
+      - name: Stop mokattAPI background process
+        if: always()
+        run: |
+          if [ -f mokattapi.pid ]; then
+            kill "$(cat mokattapi.pid)" || true
+          fi
+
+      - name: Upload Integration & k6 Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-integration-and-k6-reports
+          path: |
+            target/surefire-reports/
+            k6-results/
+            mokattapi-ci.log
+          retention-days: 14
